@@ -1,3 +1,4 @@
+import numpy as np
 
 LINESTYLES = ("--", ":", "-.")
 
@@ -29,7 +30,6 @@ def _summary(model_fit, n_points):
 
 def plot_autocorrelation(fits, *, channel_names=None, log_y=True, max_lag_um=None):
     import matplotlib.pyplot as plt
-    import numpy as np
 
     channels = fits.channels
     names = channel_names or {c: f"ch {c}" for c in channels}
@@ -59,11 +59,17 @@ def plot_autocorrelation(fits, *, channel_names=None, log_y=True, max_lag_um=Non
                 lags = profile.lags_um
                 last_lag = max(last_lag, float(lags[-1]))
                 color = cut_colors.get(direction, "k")
-                prefix = f"{direction.upper()} " if combined_cuts else ""
+                prefix = f"{direction.upper()} " #if combined_cuts else ""
                 measured = display_curve(profile.measured_curve)
                 ax.plot(lags, measured, color=color, lw=1.2, label=f"{prefix}data", zorder=3)
                 if len(lags) <= MARKER_LIMIT:
                     ax.plot(lags, measured, ls="none", marker="o", ms=2.6, color=color, zorder=4)
+
+                exp_line_crossed = profile.measured_curve < (1/np.exp(1))
+                if exp_line_crossed.any():
+                    lines.append(f"{prefix}1/e {lags[np.argmax(exp_line_crossed)]:.3g} µm")
+                ax.axhline(1/np.exp(1), color="black", lw=0.8, ls=":", label="1/e")
+                ax.text(-0.01, np.exp(-1), "1/e", color="black", fontsize=8, ha="right", va="center", transform=ax.get_yaxis_transform(), clip_on=False)
 
                 model_fits = getattr(fits, direction)[channel]
                 for index, model_fit in enumerate(model_fits.values()):
@@ -85,7 +91,7 @@ def plot_autocorrelation(fits, *, channel_names=None, log_y=True, max_lag_um=Non
                           fontsize=7, fontfamily="monospace")
 
     meta = fits.meta
-    fig.suptitle(f"autocorrelation — tile {meta['tile_size']} px, "
+    fig.suptitle(f"autocorrelation - tile {meta['tile_size']} px, "
                  f"XY spacing : {meta['xy_spacing_um']:g} µm/px, Z spacing {meta['z_spacing_um']:g} µm/px",
                  fontsize=10)
     fig.tight_layout()
