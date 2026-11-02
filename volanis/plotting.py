@@ -1,6 +1,5 @@
 
 LINESTYLES = ("--", ":", "-.")
-AXIS_LABEL = {"xy": "distance (µm)", "z": "dz (µm)"}
 
 MARKER_LIMIT = 40
 
@@ -34,39 +33,55 @@ def plot_autocorrelation(fits, *, channel_names=None, log_y=True, max_lag_um=Non
 
     channels = fits.channels
     names = channel_names or {c: f"ch {c}" for c in channels}
-    fig, axes = plt.subplots(len(channels), 2, figsize=(13.2, 3.6 * len(channels)),
+    fig, axes = plt.subplots(len(channels), 3, figsize=(20, 4.8 * len(channels)),
                              squeeze=False)
+    panels = (
+        (("xy",), "XY radial", "distance (µm)"),
+        (("x", "y"), "X / Y cuts", "distance (µm)"),
+        (("z",), "Z cut", "dz (µm)"),
+    )
+    cut_colors = {"x": "#0072B2", "y": "#D55E00"}
 
-    clamp = (lambda v: np.maximum(v, 1e-2)) if log_y else (lambda v: v)
+    def display_curve(values: np.ndarray) -> np.ndarray:
+        if log_y:
+            return np.maximum(values, 1e-2)
+        return values
 
     for row, channel in enumerate(channels):
-        for col, direction in enumerate(("xy", "z")):
-            ax = axes[row][col]
-            profile = getattr(fits.result, direction)[channel]
-            lags = profile.lags_um
-            ax.plot(lags, clamp(profile.measured_curve), color="k", lw=1.2, label="data",
-                    zorder=3)
-            if len(lags) <= 40:
-                ax.plot(lags, clamp(profile.measured_curve), ls="none", marker="o", ms=2.6,
-                        color="k", zorder=4)
-
+        for column, (directions, title, axis_label) in enumerate(panels):
+            ax = axes[row, column]
             lines = []
-            for i, model_fit in enumerate(getattr(fits, direction)[channel].values()):
-                if model_fit.status != "failed":
-                    ax.plot(lags[1:], clamp(model_fit.fitted_curve),
-                            ls=LINESTYLES[i % len(LINESTYLES)], lw=1.4,
-                            label=model_fit.model)
-                lines.append(_summary(model_fit, len(lags)))
+            last_lag = 0.0
+            combined_cuts = directions == ("x", "y")
 
-            ax.set_title(f"{names[channel]} {direction}", fontsize=12)
+            for direction in directions:
+                profile = getattr(fits.result, direction)[channel]
+                lags = profile.lags_um
+                last_lag = max(last_lag, float(lags[-1]))
+                color = cut_colors.get(direction, "k")
+                prefix = f"{direction.upper()} " if combined_cuts else ""
+                measured = display_curve(profile.measured_curve)
+                ax.plot(lags, measured, color=color, lw=1.2, label=f"{prefix}data", zorder=3)
+                if len(lags) <= MARKER_LIMIT:
+                    ax.plot(lags, measured, ls="none", marker="o", ms=2.6, color=color, zorder=4)
+
+                model_fits = getattr(fits, direction)[channel]
+                for index, model_fit in enumerate(model_fits.values()):
+                    if model_fit.status != "failed":
+                        ax.plot(lags[1:], display_curve(model_fit.fitted_curve),
+                                color=cut_colors.get(direction),
+                                ls=LINESTYLES[index % len(LINESTYLES)], lw=1.4, alpha=0.5,
+                                label=f"{prefix}{model_fit.model}")
+                    lines.append(prefix + _summary(model_fit, len(lags)))
+
+            ax.set_title(f"{names[channel]} {title}", fontsize=12)
             ax.grid(alpha=0.3, which="both")
-            ax.legend(loc="upper right", fontsize=8)
+            ax.legend(loc="upper right", fontsize=8, ncol=2 if combined_cuts else 1)
             if log_y:
                 ax.set_yscale("log")
                 ax.set_ylim(1e-2 * 0.75, 1.4)
-            ax.set_xlim(0, max_lag_um or lags.max())
-
-            ax.set_xlabel(AXIS_LABEL[direction] + "\n" + "\n".join(lines),
+            ax.set_xlim(0, last_lag if max_lag_um is None else max_lag_um)
+            ax.set_xlabel(axis_label + "\n" + "\n".join(lines),
                           fontsize=7, fontfamily="monospace")
 
     meta = fits.meta

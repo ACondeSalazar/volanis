@@ -58,6 +58,8 @@ class ModelFit:
 @dataclass(frozen=True)
 class AutocorrelationFit:
     xy: dict[int, dict[str, ModelFit]]
+    x: dict[int, dict[str, ModelFit]]
+    y: dict[int, dict[str, ModelFit]]
     z: dict[int, dict[str, ModelFit]]
     result: AutocorrelationResult
 
@@ -125,7 +127,7 @@ def _fit_one(model: str, lags: np.ndarray, curve: np.ndarray, add_constant : boo
 
 
 def fit(source, *, models=("single", "double", "triple")) -> AutocorrelationFit:
-    """fit positive lags of XY and Z profiles normalized at lag zero, in physical units"""
+    """Fit positive lags of radial XY and X/Y/Z cuts in physical units."""
     result = source
     if not isinstance(source, AutocorrelationResult):
         result = AutocorrelationResult.load(source)
@@ -134,9 +136,9 @@ def fit(source, *, models=("single", "double", "triple")) -> AutocorrelationFit:
         if model not in MODELS:
             raise ValueError(f"unknown model {model}; choose from {sorted(MODELS)}")
 
-    fits = {"xy": {}, "z": {}}
+    fits = {"xy": {}, "x": {}, "y": {}, "z": {}}
 
-    for direction in ("xy", "z"):
+    for direction in ("xy", "x", "y", "z"):
         for channel, profile in getattr(result, direction).items():
             # lag zero is always 1 for both data and model
             lags = profile.lags_um[1:]
@@ -148,4 +150,4 @@ def fit(source, *, models=("single", "double", "triple")) -> AutocorrelationFit:
             for model in models:
                 fits[direction][channel][model] = _fit_one(model, lags, curve)
 
-    return AutocorrelationFit(fits["xy"], fits["z"], result)
+    return AutocorrelationFit(xy=fits["xy"], x=fits["x"], y=fits["y"], z=fits["z"], result=result)

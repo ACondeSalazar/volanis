@@ -28,6 +28,8 @@ class Profile:
 @dataclass(frozen=True)
 class AutocorrelationResult:
     xy: dict[int, Profile]
+    x: dict[int, Profile]
+    y: dict[int, Profile]
     z: dict[int, Profile]
     meta: dict
 
@@ -38,7 +40,7 @@ class AutocorrelationResult:
     def save(self, path):
         arrays = {"meta": np.array(json.dumps(self.meta))}
 
-        for direction in ("xy", "z"):
+        for direction in ("xy", "x", "y", "z"):
             for channel, profile in getattr(self, direction).items():
                 arrays[f"{direction}_lags_c{channel}"] = profile.lags_um
                 arrays[f"{direction}_curve_c{channel}"] = profile.measured_curve
@@ -50,17 +52,18 @@ class AutocorrelationResult:
     def load(cls, path):
         with np.load(path) as data:
             meta = json.loads(str(data["meta"]))
-            curves = {"xy": {}, "z": {}}
+            curves = {"xy": {}, "x": {}, "y": {}, "z": {}}
 
-            for direction in ("xy", "z"):
+            for direction in ("xy", "x", "y", "z"):
+                spacing_key = "z_spacing_um" if direction == "z" else "xy_spacing_um"
                 for channel in meta["channels"]:
                     curves[direction][channel] = Profile(
                         data[f"{direction}_lags_c{channel}"],
                         data[f"{direction}_curve_c{channel}"],
-                        meta[f"{direction}_spacing_um"],
+                        meta[spacing_key],
                     )
 
-        return cls(curves["xy"], curves["z"], meta)
+        return cls(xy=curves["xy"], x=curves["x"], y=curves["y"], z=curves["z"], meta=meta)
 
 
 def _radial_average(plane: np.ndarray, max_radius: int) -> np.ndarray:
@@ -73,10 +76,8 @@ def _radial_average(plane: np.ndarray, max_radius: int) -> np.ndarray:
     return sums / counts
 
 
-def _cube_profiles(
-    cube: torch.Tensor, max_radius: int, max_z_lag: int
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Center the tile in place and return normalized XY and Z autocorrelations."""
+def _cube_profiles(cube: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[str, np.ndarray] | None:
+    """return radial XY and X/Y/Z cuts"""
     depth, height, width = cube.shape
 
     # Padding prevents wraparound within the requested XY lag range.
@@ -119,12 +120,17 @@ def _cube_profiles(
 
     offsets = np.abs(np.arange(-max_radius, max_radius + 1))
     xy_pairs = depth * np.outer(height - offsets, width - offsets)
-    xy_curve = _radial_average(plane / xy_pairs, max_radius)
-    return xy_curve / variance, z_curve / variance
+    plane = plane / xy_pairs
+    center = max_radius
+    return {
+        "xy": _radial_average(plane, max_radius) / variance,
+        "x": plane[center, center:] / variance,
+        "y": plane[center:, center] / variance,
+        "z": z_curve / variance,
+    }
 
 
 def _profile(curves: list, spacing_um: float) -> Profile:
-    # tiles are already normalized at lag zero, averaging keeps that scale
     mean = np.mean(curves, axis=0)
     lags = np.arange(len(mean)) * spacing_um
     return Profile(lags, mean, spacing_um)
@@ -153,7 +159,7 @@ def _load_cube( volume: Volume, tile: Tile, channel: int, cube: torch.Tensor, ex
         del source
 
 
-def autocorrelation( volume: Volume, output_path, *, channels=None, tile_size: int = 1024, max_tiles: int | None = 32, tissue_fraction: float = 0.1, device: str = "cuda", n_workers: int = 4) -> AutocorrelationResult:
+def autocorrelation( volume: Volume, output_path, *, channels=None, tile_size: int = 1024, max_tiles: int | None = 32, tissue_fraction: float = 0.1, device: str = "cuda", n_workers: int = 6) -> AutocorrelationResult:
     """Average full-depth tile ACFs"""
     if n_workers < 1: raise ValueError("n_workers must be positive")
 
@@ -184,33 +190,31 @@ def autocorrelation( volume: Volume, output_path, *, channels=None, tile_size: i
             raise ValueError( f"channel {channel}: no full {tile_size}x{tile_size} signal tile found, try lowering tissue fraction or tile_size" )
 
     cube = torch.empty( (depth, tile_size, tile_size), dtype=torch.float32, device=device )
-    xy = {}
-    z = {}
+    profiles = {"xy": {}, "x": {}, "y": {}, "z": {}}
     used_tiles = {}
 
     with ThreadPoolExecutor(max_workers=n_workers) as executor:
         for channel in channels:
             selected_tiles = selected_tiles_by_channel[channel]
-            xy_curves = []
-            z_curves = []
+            tile_curves = {direction: [] for direction in profiles}
             used_tiles[str(channel)] = []
 
             for tile in tqdm(selected_tiles, desc=f"acf channel {channel}"):
                 _load_cube(volume, tile, channel, cube, executor, n_workers)
-                profiles = _cube_profiles(cube, tile_size // 2, depth // 2)
-                if profiles is None:
+                tile_profiles = _cube_profiles(cube, tile_size // 2, depth // 2)
+                if tile_profiles is None:
                     continue
 
-                xy_curve, z_curve = profiles
-                xy_curves.append(xy_curve)
-                z_curves.append(z_curve)
+                for direction, curve in tile_profiles.items():
+                    tile_curves[direction].append(curve)
                 used_tiles[str(channel)].append(list(tile))
 
-            if not xy_curves:
+            if not tile_curves["xy"]:
                 raise ValueError( f"channel {channel}: all selected tiles have zero or invalid variance" )
 
-            xy[channel] = _profile(xy_curves, volume.xy_spacing_um)
-            z[channel] = _profile(z_curves, volume.z_spacing_um)
+            for direction, curves in tile_curves.items():
+                spacing = volume.z_spacing_um if direction == "z" else volume.xy_spacing_um
+                profiles[direction][channel] = _profile(curves, spacing)
 
     meta = {
         "channels": channels,
@@ -227,6 +231,6 @@ def autocorrelation( volume: Volume, output_path, *, channels=None, tile_size: i
         "tissue_fraction": float(tissue_fraction),
     }
 
-    result = AutocorrelationResult(xy, z, meta)
+    result = AutocorrelationResult(xy=profiles["xy"], x=profiles["x"], y=profiles["y"], z=profiles["z"], meta=meta)
     result.save(output_path)
     return result
