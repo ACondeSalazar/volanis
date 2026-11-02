@@ -78,7 +78,7 @@ class AutocorrelationFit:
         return min(usable, key=lambda fit: fit.aic) if usable else None
 
 
-def _fit_one(model: str, lags: np.ndarray, curve: np.ndarray, add_constant : bool = True) -> ModelFit:
+def _fit_one(model: str, lags: np.ndarray, curve: np.ndarray, add_constant : bool = False) -> ModelFit:
     function, n_lengths = MODELS[model]
     n_core = 2 * n_lengths - 1
     max_lag = float(lags.max())

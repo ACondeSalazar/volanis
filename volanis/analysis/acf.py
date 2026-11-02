@@ -86,7 +86,8 @@ def _cube_profiles(cube: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[
     fft_shape = (padded_height, padded_width)
 
     with torch.no_grad():
-        cube -= cube.mean()
+        #cube -= cube.mean()
+        cube -= cube.mean(dim=(1, 2), keepdim=True)
 
         power = torch.zeros(
             (padded_height, padded_width // 2 + 1),
