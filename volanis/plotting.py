@@ -76,7 +76,7 @@ def plot_autocorrelation(fits, *, channel_names=None, log_y=True, max_lag_um=Non
                     if model_fit.status != "failed":
                         ax.plot(lags[1:], display_curve(model_fit.fitted_curve),
                                 color=cut_colors.get(direction),
-                                ls=LINESTYLES[index % len(LINESTYLES)], lw=1.4, alpha=0.5,
+                                ls=LINESTYLES[index % len(LINESTYLES)], lw=2.0, alpha=0.3,
                                 label=f"{prefix}{model_fit.model}")
                     lines.append(prefix + _summary(model_fit, len(lags)))
 

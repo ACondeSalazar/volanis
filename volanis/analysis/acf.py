@@ -23,6 +23,7 @@ class Profile:
     lags_um: np.ndarray
     measured_curve: np.ndarray
     spacing_um: float
+    tiles_curves : np.ndarray
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,7 @@ class AutocorrelationResult:
             for channel, profile in getattr(self, direction).items():
                 arrays[f"{direction}_lags_c{channel}"] = profile.lags_um
                 arrays[f"{direction}_curve_c{channel}"] = profile.measured_curve
+                arrays[f"{direction}_tiles_c{channel}"] = profile.tiles_curves
 
         np.savez(path, **arrays)
         return path
@@ -61,6 +63,7 @@ class AutocorrelationResult:
                         data[f"{direction}_lags_c{channel}"],
                         data[f"{direction}_curve_c{channel}"],
                         meta[spacing_key],
+                        data[f"{direction}_tiles_c{channel}"]
                     )
 
         return cls(xy=curves["xy"], x=curves["x"], y=curves["y"], z=curves["z"], meta=meta)
@@ -132,9 +135,9 @@ def _cube_profiles(cube: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[
 
 
 def _profile(curves: list, spacing_um: float) -> Profile:
-    mean = np.mean(curves, axis=0)
-    lags = np.arange(len(mean)) * spacing_um
-    return Profile(lags, mean, spacing_um)
+    tiles_curves = np.array(curves)
+    lags = np.arange(tiles_curves.shape[1]) * spacing_um
+    return Profile(lags, tiles_curves.mean(axis=0), spacing_um, tiles_curves)
 
 
 def _load_cube( volume: Volume, tile: Tile, channel: int, cube: torch.Tensor, executor: ThreadPoolExecutor, n_workers: int ) -> None:
