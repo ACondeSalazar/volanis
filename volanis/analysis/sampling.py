@@ -12,28 +12,29 @@ def _axis_starts(start: int, stop: int, extent: int, tile_size: int) -> list[int
         stop = start + tile_size
 
     last = stop - tile_size
-    starts = list(range(start, last + 1, tile_size // 2))
-    if starts[-1] != last:
-        starts.append(last)
-    return starts
+    return list(range(start, last + 1, tile_size // 2))
 
 
-def _mean_overview(volume: Volume) -> tuple[np.ndarray, int]:
+def overview_level(volume: Volume) -> tuple[Volume, int]:
+    """First level with at most OVERVIEW_MAX_PX pixels per side, and its scale relative to volume."""
     level = volume.level
     size = max(volume.shape[1:3])
     while size > OVERVIEW_MAX_PX:
         if volume.has_pyramid and level + 1 >= volume.n_levels: raise ValueError("a smaller TIFF pyramid level is needed")
         level += 1
         size = (size + 1) // 2
+    return volume.at_level(level), 2 ** (level - volume.level)
 
-    overview = volume.at_level(level)
+
+def _mean_overview(volume: Volume) -> tuple[np.ndarray, int]:
+    overview, scale = overview_level(volume)
     mean = np.zeros(overview.shape[1:], dtype=np.float32)
     for section in range(len(volume)):
         image = overview.read_slice(section)
         mean += image
         del image
     mean /= len(volume)
-    return mean, 2 ** (level - volume.level)
+    return mean, scale
 
 
 def sample_tiles( volume: Volume, *, channels: list[int], tile_size: int, max_tiles: int | None, tissue_fraction: float, seed: int, ) -> dict[int, list[Tile]]:

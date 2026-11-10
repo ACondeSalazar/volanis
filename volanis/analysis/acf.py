@@ -11,7 +11,7 @@ from scipy.fft import next_fast_len
 from tqdm import tqdm
 
 from ..volume import Tile, Volume
-from .sampling import sample_tiles
+from .sampling import overview_level, sample_tiles
 
 
 SEED = 0 # seed for random numbers
@@ -79,8 +79,8 @@ def _radial_average(plane: np.ndarray, max_radius: int) -> np.ndarray:
     return sums / counts
 
 
-def _cube_profiles(cube: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[str, np.ndarray] | None:
-    """return radial XY and X/Y/Z cuts"""
+def _cube_profiles(cube: torch.Tensor, section_means: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[str, np.ndarray] | None:
+    """return radial XY and X/Y/Z cuts of the covariance around the section means, not divided by the variance"""
     depth, height, width = cube.shape
 
     # Padding prevents wraparound within the requested XY lag range.
@@ -90,7 +90,7 @@ def _cube_profiles(cube: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[
 
     with torch.no_grad():
         #cube -= cube.mean()
-        cube -= cube.mean(dim=(1, 2), keepdim=True)
+        cube -= section_means[:, None, None]
 
         power = torch.zeros(
             (padded_height, padded_width // 2 + 1),
@@ -127,17 +127,42 @@ def _cube_profiles(cube: torch.Tensor, max_radius: int, max_z_lag: int) -> dict[
     plane = plane / xy_pairs
     center = max_radius
     return {
-        "xy": _radial_average(plane, max_radius) / variance,
-        "x": plane[center, center:] / variance,
-        "y": plane[center:, center] / variance,
-        "z": z_curve / variance,
+        "xy": _radial_average(plane, max_radius),
+        "x": plane[center, center:],
+        "y": plane[center:, center],
+        "z": z_curve,
     }
 
 
 def _profile(curves: list, spacing_um: float) -> Profile:
-    tiles_curves = np.array(curves)
-    lags = np.arange(tiles_curves.shape[1]) * spacing_um
-    return Profile(lags, tiles_curves.mean(axis=0), spacing_um, tiles_curves)
+    """Average the tile covariances (same-size tiles, so equal to pooling all pairs), then normalise once."""
+    tile_covariances = np.array(curves)
+    mean_covariance = tile_covariances.mean(axis=0)
+    tiles_curves = tile_covariances / tile_covariances[:, :1]
+    lags = np.arange(tile_covariances.shape[1]) * spacing_um
+    return Profile(lags, mean_covariance / mean_covariance[0], spacing_um, tiles_curves)
+
+
+def _section_means(volume: Volume, channel: int, tiles: list[Tile]) -> np.ndarray:
+    """Mean of each section over the sampled tiles, read at the overview level (pyramid levels keep the mean)."""
+    overview, scale = overview_level(volume)
+    depth, overview_height, overview_width, _ = overview.shape
+
+    means = np.zeros(depth)
+    for section in range(depth):
+        image = overview.read_region(section, 0, 0, overview_width, overview_height, channel=channel)[..., 0]
+        total = 0.0
+        count = 0
+        for tile in tiles:
+            top = tile.y // scale
+            bottom = (tile.y + tile.height + scale - 1) // scale
+            left = tile.x // scale
+            right = (tile.x + tile.width + scale - 1) // scale
+            region = image[top:bottom, left:right]
+            total += float(region.sum())
+            count += region.size
+        means[section] = total / count
+    return means
 
 
 def _load_cube( volume: Volume, tile: Tile, channel: int, cube: torch.Tensor, executor: ThreadPoolExecutor, n_workers: int ) -> None:
@@ -164,7 +189,7 @@ def _load_cube( volume: Volume, tile: Tile, channel: int, cube: torch.Tensor, ex
 
 
 def autocorrelation( volume: Volume, output_path, *, channels=None, tile_size: int = 1024, max_tiles: int | None = 32, tissue_fraction: float = 0.1, device: str = "cuda", n_workers: int = 6) -> AutocorrelationResult:
-    """Average full-depth tile ACFs"""
+    """Average full-depth tile covariances, around one mean per section, then normalise"""
     if n_workers < 1: raise ValueError("n_workers must be positive")
 
     if device not in ("cpu", "cuda"): raise ValueError("device must be 'cpu' or 'cuda'")
@@ -200,12 +225,14 @@ def autocorrelation( volume: Volume, output_path, *, channels=None, tile_size: i
     with ThreadPoolExecutor(max_workers=n_workers) as executor:
         for channel in channels:
             selected_tiles = selected_tiles_by_channel[channel]
+            means = _section_means(volume, channel, selected_tiles)
+            section_means = torch.tensor(means, dtype=torch.float32, device=device)
             tile_curves = {direction: [] for direction in profiles}
             used_tiles[str(channel)] = []
 
             for tile in tqdm(selected_tiles, desc=f"acf channel {channel}"):
                 _load_cube(volume, tile, channel, cube, executor, n_workers)
-                tile_profiles = _cube_profiles(cube, tile_size // 2, depth // 2)
+                tile_profiles = _cube_profiles(cube, section_means, tile_size // 2, depth // 2)
                 if tile_profiles is None:
                     continue
 
