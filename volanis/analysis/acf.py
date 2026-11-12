@@ -9,7 +9,7 @@ from tqdm import tqdm
 
 from ..volume import Tile, Volume
 from .sampling import footprint, inside_image, sample_tiles, tile_tissue, tissue_masks
-from .sums import covariances, fine_squares, masked_sections, masked_strips, pair_counts, xy_sums, z_sums
+from .sums import covariances, masked_sections, masked_strips, pair_counts, xy_sums, z_sums
 
 
 SEED = 0  # seed for random numbers
@@ -128,32 +128,33 @@ def _read_tile(volume: Volume, tile: Tile, channel: int, executor: ThreadPoolExe
     return tile_data
 
 
-def _footprint_squares(volume: Volume, fine_tiles: list[Tile], factor: int, channels: list[int], section_means: np.ndarray, masks: np.ndarray, mask_level: int, device: str, executor: ThreadPoolExecutor) -> np.ndarray:
-    """Per channel, sum of squared differences to the section means, in the tissue under the fine tiles."""
-    squares = np.zeros(len(channels))
-    for tile in fine_tiles:
-        tile_footprint = footprint(tile, factor)
-        tissue = {volume.level: tile_tissue(volume, masks, mask_level, tile_footprint)}
+def _tissue_variance(volume: Volume, tiles: list[Tile], channels: list[int], section_means: np.ndarray, masks: np.ndarray, mask_level: int, device: str, executor: ThreadPoolExecutor) -> dict[int, float]:
+    """Per channel, mean squared difference to the section means in the tiles' tissue."""
+    squares = {channel: 0.0 for channel in channels}
+    pixels = 0
+    for tile in tiles:
+        tissue = tile_tissue(volume, masks, mask_level, tile)
+        tissue_rows, tissue_columns = tissue
+        # tissue pixels per mask column, then summed over the tile columns that use each mask column
+        pixels += int(tissue_rows.sum(axis=(0, 1))[tissue_columns].sum())
         for index, channel in enumerate(channels):
-            channel_data = _read_tile(volume, tile_footprint, channel, executor)
-            squares[index] += fine_squares(channel_data, section_means[index], tissue, device)[volume.level]
-    return squares
+            channel_data = _read_tile(volume, tile, channel, executor)
+            for section in masked_sections(channel_data, section_means[index], tissue, device):
+                squares[channel] += section.square().sum(dtype=torch.float64).item()
+    return {channel: squares[channel] / pixels for channel in channels}
 
 
-def _level_sums(volume: Volume, tiles: list[Tile], channels: list[int], section_means: np.ndarray, masks: np.ndarray, mask_level: int, coarser_volumes: dict[int, Volume], device: str, executor: ThreadPoolExecutor) -> tuple[dict, dict, dict]:
-    """Curves of one level over all its tiles, each tile's curves, and the fine squares for each coarser level."""
+def _level_sums(volume: Volume, tiles: list[Tile], channels: list[int], section_means: np.ndarray, masks: np.ndarray, mask_level: int, device: str, executor: ThreadPoolExecutor) -> tuple[dict, dict]:
+    """Curves of one level over all its tiles, and each tile's curves."""
     side = tiles[0].width
-    plane_side = 2 * (side // 2) + 1
-    max_z_lag = len(volume) // 2
 
-    # empty sums
+    # empty sums, arrays after the first tile
     product_sums = {}
     tile_curves = {}
     for channel in channels:
-        product_sums[channel] = {"plane": np.zeros((plane_side, plane_side)), "z": np.zeros(max_z_lag + 1)}
+        product_sums[channel] = {"plane": 0.0, "z": 0.0}
         tile_curves[channel] = {direction: [] for direction in DIRECTIONS}
-    pair_sums = {"plane": np.zeros((plane_side, plane_side)), "z": np.zeros(max_z_lag + 1)}
-    squares = {level: np.zeros(len(channels)) for level in coarser_volumes}
+    pair_sums = {"plane": 0.0, "z": 0.0}
 
     for tile in tqdm(tiles, desc=f"acf level {volume.level}"):
         # pair counts
@@ -161,12 +162,6 @@ def _level_sums(volume: Volume, tiles: list[Tile], channels: list[int], section_
         pair_plane, pair_z = pair_counts(tissue, device)
         pair_sums["plane"] += pair_plane
         pair_sums["z"] += pair_z
-
-        # coarser levels' tissue, for the contrast they keep
-        coarse_tissues = {}
-        for level, coarser_volume in coarser_volumes.items():
-            factor = 2 ** (level - volume.level)
-            coarse_tissues[level] = tile_tissue(coarser_volume, masks, mask_level, footprint(tile, factor))
 
         # product sums of each channel, one channel in memory at a time
         for index, channel in enumerate(channels):
@@ -181,10 +176,6 @@ def _level_sums(volume: Volume, tiles: list[Tile], channels: list[int], section_
             for direction, curve in curves.items():
                 tile_curves[channel][direction].append(curve / curves["xy"][0])
 
-            if coarse_tissues:
-                for level, total in fine_squares(channel_data, means, coarse_tissues, device).items():
-                    squares[level][index] += total
-
             del channel_data
 
     # curves over all tiles
@@ -194,32 +185,16 @@ def _level_sums(volume: Volume, tiles: list[Tile], channels: list[int], section_
         level_covariances[channel] = covariances(products["plane"], products["z"], pair_sums["plane"], pair_sums["z"])
         for direction in DIRECTIONS:
             tile_curves[channel][direction] = np.array(tile_curves[channel][direction])
-    return level_covariances, tile_curves, squares
-
-
-def _channel_index(channel, n_channels: int) -> int:
-    if not isinstance(channel, (int, np.integer)) or not 0 <= channel < n_channels:
-        raise ValueError(f"channel {channel} outside 0..{n_channels - 1}")
-    return int(channel)
+    return level_covariances, tile_curves
 
 
 def autocorrelation(volume: Volume, output_path, *, levels=None, channels=None, nuclear_channel: int | None = None, mask_level: int | None = None, tile_size: int = 1024, max_tiles: int | None = 32, tissue_fraction: float = 0.1, device: str = "cuda", n_workers: int = 6) -> AutocorrelationResult:
     """Autocorrelation of each channel in tissue, over several pyramid levels joined into one curve per direction."""
-    # checking arguments
-    if not 0 <= tissue_fraction <= 1: raise ValueError("tissue_fraction must be between 0 and 1")
-
-    depth, _, _, n_channels = volume.shape
-    tile_size = int(tile_size)
-
-    if levels is None: levels = [volume.level]
-    if not levels: raise ValueError("levels must not be empty")
-    if len(set(levels)) != len(levels): raise ValueError("levels must not repeat")
-    levels = sorted(int(level) for level in levels)
-
-    if channels is None: channels = list(range(n_channels))
-    if not channels: raise ValueError("channels must not be empty")
-    channels = [_channel_index(channel, n_channels) for channel in channels]
-    if nuclear_channel is not None: nuclear_channel = _channel_index(nuclear_channel, n_channels)
+    # default arguments
+    if levels is None: levels = range(volume.level, volume.n_levels)
+    levels = sorted(levels)
+    if channels is None: channels = list(range(volume.shape[3]))
+    if mask_level is None: mask_level = volume.n_levels - 1
 
     # checking tile size
     finest = levels[0]
@@ -234,11 +209,11 @@ def autocorrelation(volume: Volume, output_path, *, levels=None, channels=None, 
     if tile_size > min(finest_width, finest_height): raise ValueError(f"level {finest}: tile_size is bigger than the image")
     total_factor = 2 ** (levels[-1] - finest)
     if tile_size % total_factor != 0: raise ValueError(f"tile_size must be a multiple of {total_factor} to reach level {levels[-1]}")
+    # Each coarse pixel must lie in one mask pixel, so that a level and its footprints cover the same tissue.
+    if mask_level < levels[-1]: raise ValueError(f"mask_level must be at least the coarsest level used, {levels[-1]}")
 
     # tissue masks
     print("building tissue masks")
-    if mask_level is None: mask_level = volume.n_levels - 1
-    mask_level = int(mask_level)
     mask_volume = volume.at_level(mask_level)
     masks = tissue_masks(mask_volume, nuclear_channel)
     coverage = masks.mean(axis=0)
@@ -258,27 +233,23 @@ def autocorrelation(volume: Volume, output_path, *, levels=None, channels=None, 
     section_means = _section_means(mask_volume, channels, masks)
 
     # sums over the tiles, finest level first
-    print("summing the finest level")
+    print("summing the levels")
     level_covariances = {}
     tile_curves = {}
     kept_contrast = {}
     with ThreadPoolExecutor(max_workers=n_workers) as executor:
-        coarser_volumes = {level: level_volumes[level] for level in levels[1:]}
-        level_covariances[finest], tile_curves[finest], squares = _level_sums(
-            level_volumes[finest], tiles[finest], channels, section_means, masks, mask_level, coarser_volumes, device, executor)
+        for level in levels:
+            level_covariances[level], tile_curves[level] = _level_sums(
+                level_volumes[level], tiles[level], channels, section_means, masks, mask_level, device, executor)
+            if level == finest:
+                continue
 
-        print("measuring contrast and summing the coarser levels")
-        for level in levels[1:]:
-            # contrast kept by this level
-            if np.any(squares[level] <= 0): raise ValueError(f"level {level}: no tissue under the finest tiles to measure the contrast it keeps")
-            factor = 2 ** (level - finest)
-            coarse_squares = _footprint_squares(level_volumes[level], tiles[finest], factor, channels, section_means, masks, mask_level, device, executor)
-            # Both sums cover the same tissue; one coarse pixel stands for factor x factor fine pixels.
-            kept_contrast[level] = dict(zip(channels, coarse_squares * factor**2 / squares[level]))
-
-            # sums of this level
-            level_covariances[level], tile_curves[level], _ = _level_sums(
-                level_volumes[level], tiles[level], channels, section_means, masks, mask_level, {}, device, executor)
+            # Contrast kept by this level: its variance over the finest variance, both on the finest tiles' tissue.
+            footprints = [footprint(tile, 2 ** (level - finest)) for tile in tiles[finest]]
+            footprint_variances = _tissue_variance(level_volumes[level], footprints, channels, section_means, masks, mask_level, device, executor)
+            kept_contrast[level] = {}
+            for channel in channels:
+                kept_contrast[level][channel] = footprint_variances[channel] / level_covariances[finest][channel]["xy"][0]
 
     # curves relative to the finest variance
     print("building curves")
@@ -313,7 +284,7 @@ def autocorrelation(volume: Volume, output_path, *, levels=None, channels=None, 
         "kept_contrast": kept_contrast,
         "xy_spacing_um": level_volumes[finest].xy_spacing_um,
         "z_spacing_um": volume.z_spacing_um,
-        "n_sections": depth,
+        "n_sections": len(volume),
         "source_folder": os.path.dirname(volume.paths[0]),
     }
 

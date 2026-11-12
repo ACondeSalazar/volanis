@@ -104,27 +104,3 @@ def covariances(product_plane: np.ndarray, product_z: np.ndarray, pair_plane: np
         "y": plane[center:, center],
         "z": z_curve,
     }
-
-
-def fine_squares(channel: np.ndarray, means: np.ndarray, coarse_tissues: dict[int, tuple[np.ndarray, np.ndarray]], device: str) -> dict[int, float]:
-    """For each coarser level, sum of squared differences to the section means, in that level's tissue."""
-    depth, side, _ = channel.shape
-    totals = {}
-    for level in coarse_tissues:
-        totals[level] = torch.zeros((), dtype=torch.float64, device=device)
-
-    for section in range(depth):
-        values = torch.from_numpy(channel[section]).to(device).float()
-        values -= float(means[section])
-        squares = values.square()
-        for level, (coarse_rows, coarse_columns) in coarse_tissues.items():
-            coarse_side = coarse_rows.shape[1]
-            factor = side // coarse_side
-            block_sums = squares.reshape(coarse_side, factor, coarse_side, factor).sum(dim=(1, 3))
-            coarse_tissue = torch.from_numpy(coarse_rows[section]).to(device)[:, coarse_columns]
-            totals[level] += (block_sums * coarse_tissue).sum(dtype=torch.float64)
-
-    sums = {}
-    for level, total in totals.items():
-        sums[level] = total.item()
-    return sums
