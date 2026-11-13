@@ -28,58 +28,38 @@ def tissue_masks(volume: Volume, channel: int | None) -> np.ndarray:
     return masks
 
 
-def _axis_starts(start: int, stop: int, extent: int, tile_size: int, align: int) -> list[int]:
-    """Tile starts along one axis, every half tile."""
-    # A span shorter than a tile gets one tile centred on it, inside the image when the image is big enough.
-    if stop - start < tile_size:
-        start = max(0, min((start + stop - tile_size) // 2, extent - tile_size))
-        stop = start + tile_size
-
-    last = stop - tile_size
-    starts = list(range(start, last, tile_size // 2))
-    starts.append(last)
-
-    aligned = set()
-    for position in starts:
-        aligned.add(position // align * align)
-    return sorted(aligned)
+def _under_tile(tile: Tile, scale: float) -> tuple[slice, slice]:
+    """Mask rows and columns under the tile; scale is tile pixels per mask pixel."""
+    # slicing stops at the mask's edge for a tile reaching past the image
+    rows = slice(int(tile.y / scale), math.ceil((tile.y + tile.height) / scale))
+    columns = slice(int(tile.x / scale), math.ceil((tile.x + tile.width) / scale))
+    return rows, columns
 
 
-def sample_tiles(coverage: np.ndarray, scale: float, *, align: int, extent: tuple[int, int], tile_size: int, max_tiles: int | None, tissue_fraction: float, seed: int) -> list[Tile]:
-    """Random tiles over the tissue, each with at least tissue_fraction tissue."""
-    occupied_rows = np.flatnonzero(coverage.any(axis=1))
-    occupied_columns = np.flatnonzero(coverage.any(axis=0))
-    if len(occupied_rows) == 0:
-        return []
-
-    height, width = extent
-    top = int(occupied_rows[0] * scale)
-    bottom = min(math.ceil((occupied_rows[-1] + 1) * scale), height)
-    left = int(occupied_columns[0] * scale)
-    right = min(math.ceil((occupied_columns[-1] + 1) * scale), width)
-    y_starts = _axis_starts(top, bottom, height, tile_size, align)
-    x_starts = _axis_starts(left, right, width, tile_size, align)
-
-    rng = np.random.default_rng(seed)
+def grid_tiles(volume: Volume, masks: np.ndarray, mask_level: int, tile_size: int) -> list[Tile]:
+    """Tiles side by side over the image, the ones with tissue."""
+    # same grid at every level, so tiles nest across levels
+    _, height, width, _ = volume.shape
+    scale = 2.0 ** (mask_level - volume.level)
+    tissue = masks.any(axis=0)
     tiles = []
-    for index in rng.permutation(len(y_starts) * len(x_starts)):
-        row, column = divmod(int(index), len(x_starts))
-        y = y_starts[row]
-        x = x_starts[column]
-        # Mask pixels under the tile; slicing stops at the mask's edge for a tile reaching past the image.
-        rows = slice(int(y / scale), math.ceil((y + tile_size) / scale))
-        columns = slice(int(x / scale), math.ceil((x + tile_size) / scale))
-        tissue = float(coverage[rows, columns].mean())
-        if tissue > 0 and tissue >= tissue_fraction:
-            tiles.append(Tile(x, y, tile_size, tile_size))
-            if max_tiles is not None and len(tiles) == max_tiles:
-                break
+    for y in range(0, height, tile_size):
+        for x in range(0, width, tile_size):
+            tile = Tile(x, y, tile_size, tile_size)
+            rows, columns = _under_tile(tile, scale)
+            if tissue[rows, columns].any():
+                tiles.append(tile)
     return tiles
 
 
-def footprint(tile: Tile, factor: int) -> Tile:
-    """The tile's area at a level factor times coarser."""
-    return Tile(tile.x // factor, tile.y // factor, tile.width // factor, tile.height // factor)
+def keep_tiles(volume: Volume, masks: np.ndarray, mask_level: int, tiles: list[Tile]) -> np.ndarray:
+    """Masks with tissue only under the tiles."""
+    scale = 2.0 ** (mask_level - volume.level)
+    region = np.zeros(masks.shape[1:], dtype=bool)
+    for tile in tiles:
+        rows, columns = _under_tile(tile, scale)
+        region[rows, columns] = True
+    return masks & region
 
 
 def inside_image(volume: Volume, tile: Tile) -> tuple[int, int]:
