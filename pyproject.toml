@@ -14,10 +14,11 @@ dependencies = [
     "matplotlib",
     "tqdm",
     "scikit-image",
+    "torch",
 ]
 
 [project.optional-dependencies]
-ot = ["torch", "geomloss", "pykeops"]
+ot = ["geomloss", "pykeops"]
 
 [tool.setuptools.packages.find]
 include = ["volanis*"]

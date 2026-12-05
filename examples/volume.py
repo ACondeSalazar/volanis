@@ -34,7 +34,7 @@ figure = volanis.plot_cross_section(volume, direction="xz")
 figure.savefig("output/cross_section.png", dpi=150)
 
 #------ reencode -----
-encoded = volanis.reencode(volume, "output/reencoded")
+encoded = volanis.reencode("data/sections", "output/reencoded", xy_spacing_um=0.325, z_spacing_um=24.0)
 
 print(section.shape, region.shape, xz.shape, yz.shape)
 print(level.shape, selected.shape, sparse.shape, coarse.shape, encoded.shape)

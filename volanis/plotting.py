@@ -209,7 +209,7 @@ def plot_autocorrelation(fits, *, channel_names=None):
     return fig
 
 
-def plot_cross_section(volume, direction="xz", index=None, stretch=1.0):
+def plot_cross_section(volume, direction="xz", index=None, stretch : float | None = 1.0):
     import matplotlib.pyplot as plt
 
     _, height, width, _ = volume.shape
