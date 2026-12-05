@@ -60,21 +60,23 @@ def tile_grid(width, height, tile_size, *, overlap=0):
             for x in _starts(width, tile_size, overlap)]
 
 
-def _level_image(path, level, has_pyramid, access=None):
-    kw = {"access": access} if access else {}
+def _level_image(path, channel, level, has_pyramid):
     if has_pyramid:
-        return pyvips.Image.new_from_file(path, page=level, **kw)
-    img = pyvips.Image.new_from_file(path, **kw)
+        # level 0 is the channel's page (subifd -1), level n its n-th sub-image
+        return pyvips.Image.new_from_file(path, page=channel, subifd=level - 1)
+    img = pyvips.Image.new_from_file(path, page=channel)
     return img.shrink(2 ** level, 2 ** level) if level else img
 
 
 def save_tiff(img, path, *, tile_size=256, compression="deflate"):
-    """write one pyvips image as a tiled, pyramidal, compressed .tif"""
+    """write one pyvips image as a tiled, pyramidal, compressed .tif, one page per channel"""
+    pages = pyvips.Image.arrayjoin(img.bandsplit(), across=1).copy(interpretation="multiband")
+    pages.set_type(pyvips.GValue.gint_type, "page-height", img.height)
     tmp = path + ".part"
     try:
-        img.copy(interpretation="multiband").tiffsave(
-            tmp, tile=True, tile_width=tile_size, tile_height=tile_size, pyramid=True,
-            bigtiff=True, compression=compression, predictor="none")
+        pages.tiffsave(
+            tmp, tile=True, tile_width=tile_size, tile_height=tile_size, pyramid=True, subifd=True,
+            bigtiff=True, compression=compression, level=1, predictor="none")
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -83,20 +85,11 @@ def save_tiff(img, path, *, tile_size=256, compression="deflate"):
     return path
 
 
-def _pyramid_levels(path, width, height):
+def _pyramid_levels(path):
     img = pyvips.Image.new_from_file(path)
-    if "n-pages" not in img.get_fields():
+    if "n-subifds" not in img.get_fields():
         return 1
-    levels = 1
-    for page in range(1, int(img.get("n-pages"))):
-        try:
-            p = pyvips.Image.new_from_file(path, page=page)
-        except pyvips.Error:
-            break
-        if abs(p.width - width / 2 ** page) > 1 or abs(p.height - height / 2 ** page) > 1:
-            break
-        levels += 1
-    return levels
+    return img.get("n-subifds") + 1
 
 
 @dataclass(frozen=True)
@@ -115,10 +108,10 @@ class Volume:
     def __len__(self):
         return len(self.paths)
 
-    def _open(self, index):
+    def _open(self, index, channel):
         if not 0 <= index < len(self.paths):
             raise IndexError(f"section {index} out of range for {len(self.paths)} sections")
-        image = _level_image(self.paths[index], self.level, self.has_pyramid)
+        image = _level_image(self.paths[index], channel, self.level, self.has_pyramid)
         if self.coarse_factor > 1:
             image = image.shrink(self.coarse_factor, self.coarse_factor)
         if self.blur_sigma_um > 0:
@@ -132,7 +125,7 @@ class Volume:
         if self.has_pyramid and level >= self.n_levels:
             raise ValueError(f"level {level} unavailable; sections have {self.n_levels} "
                              f"pyramid levels")
-        probe = _level_image(self.paths[0], level, self.has_pyramid)
+        probe = _level_image(self.paths[0], 0, level, self.has_pyramid)
         if self.coarse_factor > 1:
             probe = probe.shrink(self.coarse_factor, self.coarse_factor)
         if probe.width < 1 or probe.height < 1:
@@ -152,7 +145,7 @@ class Volume:
         factor = int(factor)
         if sigma_um == 0 and factor == 1:
             return self
-        image = self._open(0).shrink(factor, factor) if factor > 1 else self._open(0)
+        image = self._open(0, 0).shrink(factor, factor) if factor > 1 else self._open(0, 0)
         dtype = np.dtype(np.float32) if sigma_um else self.dtype
         return replace(self, shape=(len(self), image.height, image.width, self.shape[3]),
                        dtype=dtype, xy_spacing_um=self.xy_spacing_um * factor,
@@ -180,17 +173,18 @@ class Volume:
 
     def read_region(self, index, x, y, width, height, *, channel: int | None = None):
         """Return (height, width, channels), with one band when channel is specified."""
-        img = self._open(index)
+        _, image_height, image_width, n_channels = self.shape
         if width <= 0 or height <= 0:
             raise ValueError(f"region must be non empty, got {width}x{height}")
-        if x < 0 or y < 0 or x + width > img.width or y + height > img.height:
-            raise ValueError(f"region ({x}, {y}, {width}, {height}) outside " f"{img.width}x{img.height} section {index}")
-        region = img.crop(x, y, width, height)
+        if x < 0 or y < 0 or x + width > image_width or y + height > image_height:
+            raise ValueError(f"region ({x}, {y}, {width}, {height}) outside " f"{image_width}x{image_height} section {index}")
+        channels = range(n_channels)
         if channel is not None:
-            if not isinstance(channel, (int, np.integer)) or not 0 <= channel < img.bands:
-                raise ValueError(f"channel {channel} outside 0..{img.bands - 1}")
-            region = region.extract_band(int(channel))
-        return _to_numpy(region)
+            if not isinstance(channel, (int, np.integer)) or not 0 <= channel < n_channels:
+                raise ValueError(f"channel {channel} outside 0..{n_channels - 1}")
+            channels = [int(channel)]
+        bands = [self._open(index, each).crop(x, y, width, height) for each in channels]
+        return _to_numpy(bands[0].bandjoin(bands[1:]))
 
     def read_slice(self, index):
         """(y, x, channels) for one whole section, at the current level."""
@@ -214,43 +208,48 @@ class Volume:
         return np.stack(lines, axis=0)
 
 
-def reencode(volume, output_folder, *, tile_size=256, compression="deflate"):
-    "save the .tif stack into a new folder with tiling, pyramid and compression"
+def reencode(input_folder, output_folder, *, xy_spacing_um, z_spacing_um, tile_size=256, compression="deflate"):
+    "save the .tif sections into a new folder with tiling, pyramid, compression and one page per channel"
+    paths = _section_paths(input_folder)
     os.makedirs(output_folder, exist_ok=True)
-    for name in volume.paths:
+    for name in paths:
         out = os.path.join(output_folder, os.path.basename(name))
         if os.path.realpath(out) == os.path.realpath(name):
             raise ValueError(f"{output_folder} would overwrite the source section {name}")
 
-    for index, path in enumerate(tqdm(volume.paths, desc="reencode")):
+    for path in tqdm(paths, desc="reencode"):
         out = os.path.join(output_folder, os.path.basename(path))
         if os.path.exists(out):
             continue
-        save_tiff( volume._open(index), out, tile_size=tile_size, compression=compression)
+        save_tiff(pyvips.Image.new_from_file(path), out, tile_size=tile_size, compression=compression)
 
-    return open_volume(output_folder, xy_spacing_um=volume.xy_spacing_um,
-                       z_spacing_um=volume.z_spacing_um)
+    return open_volume(output_folder, xy_spacing_um=xy_spacing_um, z_spacing_um=z_spacing_um)
 
 
-def open_volume(folder, *, xy_spacing_um, z_spacing_um):
-    """lazy load a volume"""
+def _section_paths(folder):
     names = sorted((f for f in os.listdir(folder) if f.lower().endswith(SUFFIXES)),
                    key=_natural_key)
     if not names:
         raise ValueError(f"no .tif or .tiff sections in {folder}")
-    paths = [os.path.join(folder, n) for n in names]
+    return [os.path.join(folder, n) for n in names]
 
+
+def open_volume(folder, *, xy_spacing_um, z_spacing_um):
+    """lazy load a volume written by reencode"""
+    paths = _section_paths(folder)
     first = pyvips.Image.new_from_file(paths[0], access="sequential")
-    width, height, bands, fmt = first.width, first.height, first.bands, first.format
+    if first.bands != 1:
+        raise ValueError(f"{paths[0]}: not one page per channel, reencode the sections first")
+    width, height, bands, fmt = first.width, first.height, first.get("n-pages"), first.format
     for path in paths[1:]:
         img = pyvips.Image.new_from_file(path, access="sequential")
         for label, got, want in (("size", f"{img.width}x{img.height}", f"{width}x{height}"),
-                                 ("channels", img.bands, bands),
+                                 ("channels", img.get("n-pages"), bands),
                                  ("dtype", img.format, fmt)):
             if got != want:
                 raise ValueError(f"{path}: {label} is {got}, but {paths[0]} has {want}")
 
-    levels = {_pyramid_levels(p, width, height) for p in paths}
+    levels = {_pyramid_levels(p) for p in paths}
     has_pyramid = len(levels) == 1 and levels != {1}
     n_levels = levels.pop() if has_pyramid else 1
 

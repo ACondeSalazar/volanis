@@ -72,13 +72,17 @@ class AutocorrelationFit:
         return self.result.meta
 
     def best(self, direction: str, channel: int):
-        """lowest AIC among converged fits"""
+        """Fit with the lowest AIC."""
         fits = getattr(self, direction)[channel].values()
         usable = [fit for fit in fits if fit.status != "failed"]
         return min(usable, key=lambda fit: fit.aic) if usable else None
 
 
-def _fit_one(model: str, lags: np.ndarray, curve: np.ndarray, add_constant : bool = False) -> ModelFit:
+def _fit_one(model: str, all_lags: np.ndarray, all_values: np.ndarray, add_constant : bool = False) -> ModelFit:
+    """Fits one model, ignoring NaN."""
+    finite = np.isfinite(all_values)
+    lags = all_lags[finite]
+    curve = all_values[finite]
     function, n_lengths = MODELS[model]
     n_core = 2 * n_lengths - 1
     max_lag = float(lags.max())
@@ -106,7 +110,7 @@ def _fit_one(model: str, lags: np.ndarray, curve: np.ndarray, add_constant : boo
 
     if best is None:
         empty = np.array([])
-        failed_curve = np.full(len(lags), np.nan)
+        failed_curve = np.full(len(all_lags), np.nan)
         return ModelFit(model, empty, empty, empty, failed_curve, float("nan"), float("inf"), "failed")
 
     residual_sum, parameters, covariance = best
@@ -122,12 +126,12 @@ def _fit_one(model: str, lags: np.ndarray, curve: np.ndarray, add_constant : boo
     n_parameters = len(parameters)
     aic = n_points * np.log(residual_sum / n_points) + 2 * n_parameters if residual_sum > 0 else -np.inf
 
-    fitted_curve = function(lags, *parameters)
+    fitted_curve = function(all_lags, *parameters)
     return ModelFit(model, lengths[order], errors[order], weights[order], fitted_curve, r_squared, float(aic), "ok")
 
 
 def fit(source, *, models=("single", "double", "triple")) -> AutocorrelationFit:
-    """Fit positive lags of radial XY and X/Y/Z cuts in physical units."""
+    """Fits each model to every curve."""
     result = source
     if not isinstance(source, AutocorrelationResult):
         result = AutocorrelationResult.load(source)
@@ -143,8 +147,8 @@ def fit(source, *, models=("single", "double", "triple")) -> AutocorrelationFit:
             # lag zero is always 1 for both data and model
             lags = profile.lags_um[1:]
             curve = profile.measured_curve[1:]
-            if len(lags) == 0:
-                raise ValueError(f"{direction} channel {channel}: no positive values to fit")
+            if not np.isfinite(curve).any():
+                raise ValueError(f"{direction} channel {channel}: no finite values to fit")
 
             fits[direction][channel] = {}
             for model in models:
